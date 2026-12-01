@@ -324,8 +324,10 @@ static QString queryOauthToken(const QString &dbPath)
     QFile::copy(dbPath + QStringLiteral("-shm"), tmpBase + QStringLiteral("-shm"));
 
     QString token;
+    const QString connName = QStringLiteral("soundsail-cookies");
     {
-        const QString connName = QStringLiteral("soundsail-cookies");
+        // db/q must be destroyed before removeDatabase(), otherwise Qt warns
+        // "connection is still in use" on every harvest poll
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connName);
         db.setDatabaseName(tmpBase);
         db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
@@ -355,8 +357,8 @@ static QString queryOauthToken(const QString &dbPath)
             }
             db.close();
         }
-        QSqlDatabase::removeDatabase(connName);
     }
+    QSqlDatabase::removeDatabase(connName);
     return token;
 }
 
@@ -567,6 +569,7 @@ void AuthManager::logout()
     if (m_pending) {
         m_pending->disconnect(this);
         m_pending->abort();
+        m_pending->deleteLater();
         m_pending = nullptr;
     }
     m_ensurePending = false;
