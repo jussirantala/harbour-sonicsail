@@ -23,6 +23,29 @@
 
 static const char kAuthBase[] = "https://secure.soundcloud.com";
 static const char kApiBase[] = "https://api.soundcloud.com";
+static const qint64 kRefreshMarginMs = 5 * 60 * 1000;   // renew 5 min before expiry
+static const char kBrowserUa[] =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+// SoundCloud's web oauth_token is now a JWT that is valid for one hour.
+// Returns its payload, or an empty object for older opaque tokens.
+static QJsonObject jwtPayload(const QString &token)
+{
+    const QStringList parts = token.split(QLatin1Char('.'));
+    if (parts.size() != 3)
+        return QJsonObject();
+    const QByteArray raw = QByteArray::fromBase64(parts.at(1).toLatin1(),
+                                                  QByteArray::Base64UrlEncoding);
+    return QJsonDocument::fromJson(raw).object();
+}
+
+// Expiry of a JWT access token in epoch ms, 0 when unknown.
+static qint64 jwtExpiryMs(const QString &token)
+{
+    const double exp = jwtPayload(token).value(QStringLiteral("exp")).toDouble();
+    return exp > 0 ? qint64(exp) * 1000 : 0;
+}
 
 AuthManager::AuthManager(Settings *settings, QObject *parent)
     : QObject(parent)
@@ -31,27 +54,27 @@ AuthManager::AuthManager(Settings *settings, QObject *parent)
     , m_redirectUri(QStringLiteral("http://localhost:8080/oauth/callback"))
 {
     // Restore cached user token if present
+    m_refreshTimer = new QTimer(this);
+    m_refreshTimer->setSingleShot(true);
+    connect(m_refreshTimer, &QTimer::timeout, this, &AuthManager::refreshWebToken);
+
     const TokenStore::Token user = m_store->load(QStringLiteral("user"));
-    if (user.isValid(QDateTime::currentMSecsSinceEpoch())) {
+    if (!user.accessToken.isEmpty()) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
         m_mode = ModeUser;
         m_accessToken = user.accessToken;
         m_refreshToken = user.refreshToken;
-        m_expiresAt = user.expiresAt;
+        // A JWT carries its real expiry. Older opaque web tokens are often
+        // long-lived, so keep them for another day and let /me decide.
+        const qint64 jwtExp = jwtExpiryMs(user.accessToken);
+        if (jwtExp > 0)
+            m_expiresAt = jwtExp;
+        else if (user.isValid(now))
+            m_expiresAt = user.expiresAt;
+        else
+            m_expiresAt = now + qint64(24) * 3600 * 1000;
         m_loggedIn = true;
         // re-apply to ApiClient after connections are wired (AppController)
-        QTimer::singleShot(0, this, [this]() {
-            emit tokenReady(m_accessToken);
-            emit authStateChanged();
-        });
-    } else if (!user.accessToken.isEmpty()) {
-        // token exists but marked expired — keep it for web oauth tokens (often long-lived)
-        m_mode = ModeUser;
-        m_accessToken = user.accessToken;
-        m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
-        m_loggedIn = true;
-        TokenStore::Token t = user;
-        t.expiresAt = m_expiresAt;
-        m_store->save(t);
         QTimer::singleShot(0, this, [this]() {
             emit tokenReady(m_accessToken);
             emit authStateChanged();
@@ -298,7 +321,7 @@ void AuthManager::login()
     startPkceLogin();
 }
 
-static QString queryOauthToken(const QString &dbPath)
+static QString queryOauthToken(const QString &dbPath, QString *refreshToken = nullptr)
 {
     static bool s_sqlWarned = false;
     if (!QSqlDatabase::isDriverAvailable(QStringLiteral("QSQLITE"))) {
@@ -338,6 +361,14 @@ static QString queryOauthToken(const QString &dbPath)
                     "AND (host LIKE '%soundcloud.com') "
                     "ORDER BY LENGTH(host) DESC LIMIT 1")) && q.next()) {
                 token = q.value(0).toString();
+            }
+            // HttpOnly, so only the cookie database has it; lets us renew the
+            // one-hour access token without another sign-in
+            if (refreshToken && q.exec(QStringLiteral(
+                    "SELECT value FROM moz_cookies WHERE name = 'oauth_refresh_token' "
+                    "AND (host LIKE '%soundcloud.com') "
+                    "ORDER BY LENGTH(host) DESC LIMIT 1")) && q.next()) {
+                *refreshToken = q.value(0).toString();
             }
             if (token.isEmpty()) {
                 // fallback: any cookie value that looks like a long token on soundcloud
@@ -413,10 +444,15 @@ void AuthManager::importOwnWebProfileCookies()
     static bool s_loggedEmpty = false;
     const QStringList dbs = ownWebProfileCookieDbs();
     for (const QString &dbPath : dbs) {
-        const QString token = queryOauthToken(dbPath);
-        if (!token.isEmpty() && token != m_lastRejectedHarvest) {
+        QString refresh;
+        const QString token = queryOauthToken(dbPath, &refresh);
+        // An expired token that was already rejected is still worth another try
+        // when a refresh token we have not used yet comes with it.
+        const bool newRefresh = !refresh.isEmpty() && refresh != m_lastTriedRefresh;
+        if (!token.isEmpty() && (token != m_lastRejectedHarvest || newRefresh)) {
             qInfo() << "AuthManager: harvested oauth_token from" << dbPath
-                    << "len" << token.size();
+                    << "len" << token.size() << "refresh token" << !refresh.isEmpty();
+            m_harvestedRefresh = refresh;
             loginWithToken(token);
             return;
         }
@@ -479,13 +515,18 @@ void AuthManager::loginWithToken(const QString &token)
 
     // Store immediately — /connect/session often returns 400 and must not block login
     m_accessToken = trimmed;
+    m_refreshToken = m_harvestedRefresh;   // empty for a pasted token
+    m_harvestedRefresh.clear();
     m_pendingToken.clear();
     m_mode = ModeUser;
     m_loggedIn = true;
-    m_expiresAt = QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
+    const qint64 jwtExp = jwtExpiryMs(m_accessToken);
+    m_expiresAt = jwtExp > 0 ? jwtExp
+                             : QDateTime::currentMSecsSinceEpoch() + qint64(24) * 3600 * 1000;
 
     TokenStore::Token t;
     t.accessToken = m_accessToken;
+    t.refreshToken = m_refreshToken;
     t.expiresAt = m_expiresAt;
     t.tokenType = QStringLiteral("OAuth");
     t.mode = QStringLiteral("user");
@@ -494,6 +535,18 @@ void AuthManager::loginWithToken(const QString &token)
     emit tokenReady(m_accessToken);
     emit authStateChanged();
 
+    if (!m_refreshToken.isEmpty()
+            && m_expiresAt - kRefreshMarginMs < QDateTime::currentMSecsSinceEpoch()) {
+        // the web profile still holds an expired one-hour token: renew, then verify
+        m_verifyAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+    verifyToken();
+}
+
+void AuthManager::verifyToken()
+{
     // Validate with GET /me (the only check that matters)
     setBusy(true);
     const QString clientId = m_settings->clientId();
@@ -532,6 +585,7 @@ void AuthManager::onTokenVerifyReply()
         m_userName = me.value(QStringLiteral("username")).toString();
         m_userId = QString::number(qint64(me.value(QStringLiteral("id")).toDouble()));
         m_settings->setUserId(m_userId);
+        scheduleWebRefresh();
         // commit state before navigation reacts to loginSucceeded
         emit authStateChanged();
         emit loginSucceeded();
@@ -574,6 +628,16 @@ void AuthManager::logout()
     }
     m_ensurePending = false;
     m_pendingToken.clear();
+    m_harvestedRefresh.clear();
+    m_checkAfterRefresh = false;
+    m_verifyAfterRefresh = false;
+    if (m_webRefreshReply) {
+        m_webRefreshReply->disconnect(this);
+        m_webRefreshReply->abort();
+        m_webRefreshReply->deleteLater();
+        m_webRefreshReply = nullptr;
+    }
+    m_refreshTimer->stop();
     setBusy(false);
 
     m_loggedIn = false;
@@ -604,6 +668,22 @@ void AuthManager::refreshSession()
         return;
 
     emit sessionRefreshing();
+    m_checkRefreshTried = false;
+    if (!m_refreshToken.isEmpty()
+            && m_expiresAt - kRefreshMarginMs < QDateTime::currentMSecsSinceEpoch()) {
+        // expired web token: renew it first, then check it with /me
+        m_checkRefreshTried = true;
+        m_checkAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+    checkSession();
+}
+
+void AuthManager::checkSession()
+{
+    if (!m_loggedIn || m_accessToken.isEmpty())
+        return;
 
     const QString clientId = m_settings->clientId();
     QNetworkRequest req(QUrl(QStringLiteral(
@@ -645,6 +725,14 @@ void AuthManager::onSessionCheckReply()
         return;
     }
 
+    if (status == 401 && !m_refreshToken.isEmpty() && !m_checkRefreshTried) {
+        // the access token expired early or the clock is off: renew once first
+        m_checkRefreshTried = true;
+        m_checkAfterRefresh = true;
+        refreshWebToken();
+        return;
+    }
+
     if (status == 401) {
         // token genuinely dead — try one silent re-harvest from the web profile.
         // (403 is bot protection, NOT a bad token — never destroy the session on it)
@@ -655,6 +743,8 @@ void AuthManager::onSessionCheckReply()
         m_loggedIn = false;
         m_mode = ModeNone;
         m_accessToken.clear();
+        m_refreshToken.clear();
+        m_refreshTimer->stop();
         m_userName.clear();
         m_userId.clear();
         m_settings->setUserId(QString());
@@ -680,6 +770,115 @@ void AuthManager::onSessionCheckReply()
 
     // transient error (network, 5xx, 403 bot-protection) — keep the session
     qWarning() << "AuthManager: session check failed transiently" << status;
+}
+
+void AuthManager::refreshIfStale()
+{
+    if (m_loggedIn && !m_refreshToken.isEmpty()
+            && m_expiresAt - 60000 < QDateTime::currentMSecsSinceEpoch())
+        refreshWebToken();
+}
+
+void AuthManager::scheduleWebRefresh()
+{
+    if (!m_loggedIn || m_refreshToken.isEmpty()) {
+        m_refreshTimer->stop();
+        return;
+    }
+    qint64 delay = m_expiresAt - kRefreshMarginMs - QDateTime::currentMSecsSinceEpoch();
+    delay = qBound(qint64(5000), delay, qint64(24) * 3600 * 1000);
+    m_refreshTimer->start(int(delay));
+}
+
+// Same request the m.soundcloud.com site makes to renew its one-hour token.
+// The refresh token rotates: the response carries a new one, which replaces it.
+void AuthManager::refreshWebToken()
+{
+    if (m_webRefreshReply || !m_loggedIn || m_refreshToken.isEmpty()) {
+        if (!m_webRefreshReply && m_verifyAfterRefresh) {
+            m_verifyAfterRefresh = false;
+            verifyToken();
+        } else if (!m_webRefreshReply && m_checkAfterRefresh) {
+            m_checkAfterRefresh = false;
+            checkSession();
+        }
+        return;
+    }
+    m_lastTriedRefresh = m_refreshToken;
+    QString clientId = jwtPayload(m_accessToken).value(QStringLiteral("client_id")).toString();
+    if (clientId.isEmpty())
+        clientId = m_settings->clientId();
+
+    QUrlQuery form;
+    form.addQueryItem(QStringLiteral("client_id"), clientId);
+    form.addQueryItem(QStringLiteral("grant_type"), QStringLiteral("refresh_token"));
+    form.addQueryItem(QStringLiteral("refresh_token"), m_refreshToken);
+
+    QNetworkRequest req = tokenRequest();
+    req.setRawHeader("User-Agent", kBrowserUa);
+    m_webRefreshReply = m_nam.post(req, form.toString(QUrl::FullyEncoded).toUtf8());
+    connect(m_webRefreshReply, &QNetworkReply::finished, this, &AuthManager::onWebRefreshReply);
+}
+
+void AuthManager::onWebRefreshReply()
+{
+    QNetworkReply *reply = qobject_cast<QNetworkReply *>(sender());
+    if (!reply)
+        return;
+    reply->deleteLater();
+    if (reply != m_webRefreshReply)
+        return;
+    m_webRefreshReply = nullptr;
+
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QJsonObject json = QJsonDocument::fromJson(reply->readAll()).object();
+    const QString access = json.value(QStringLiteral("access_token")).toString();
+
+    if (status == 200 && !access.isEmpty()) {
+        m_accessToken = access;
+        const QString rotated = json.value(QStringLiteral("refresh_token")).toString();
+        if (!rotated.isEmpty())
+            m_refreshToken = rotated;
+        const int expiresIn = json.value(QStringLiteral("expires_in")).toInt();
+        const qint64 jwtExp = jwtExpiryMs(access);
+        m_expiresAt = jwtExp > 0 ? jwtExp
+                    : QDateTime::currentMSecsSinceEpoch()
+                      + qint64(expiresIn > 0 ? expiresIn : 3600) * 1000;
+
+        TokenStore::Token t;
+        t.accessToken = m_accessToken;
+        t.refreshToken = m_refreshToken;
+        t.expiresAt = m_expiresAt;
+        t.tokenType = QStringLiteral("OAuth");
+        t.mode = QStringLiteral("user");
+        m_store->save(t);   // before anything else: the old refresh token is now spent
+        qInfo() << "AuthManager: web token renewed, valid until"
+                << QDateTime::fromMSecsSinceEpoch(m_expiresAt).toString(Qt::ISODate);
+        emit tokenReady(m_accessToken);
+        scheduleWebRefresh();
+    } else if (status == 400 || status == 401) {
+        // refresh token revoked or spent: stop trying, /me or the next sign-in decides
+        qWarning() << "AuthManager: web token renewal rejected" << status;
+        m_refreshToken.clear();
+        TokenStore::Token t;
+        t.accessToken = m_accessToken;
+        t.expiresAt = m_expiresAt;
+        t.tokenType = QStringLiteral("OAuth");
+        t.mode = QStringLiteral("user");
+        m_store->save(t);
+    } else {
+        // offline, bot protection or server error: try again in two minutes
+        qWarning() << "AuthManager: web token renewal failed transiently" << status;
+        m_refreshTimer->start(2 * 60 * 1000);
+    }
+
+    if (m_verifyAfterRefresh) {
+        m_verifyAfterRefresh = false;
+        verifyToken();
+    } else if (m_checkAfterRefresh) {
+        m_checkAfterRefresh = false;
+        checkSession();
+    }
 }
 
 void AuthManager::onAuthorizeFinished()

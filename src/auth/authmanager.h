@@ -11,6 +11,8 @@
 class Settings;
 class TokenStore;
 
+class QTimer;
+
 class AuthManager : public QObject
 {
     Q_OBJECT
@@ -49,6 +51,10 @@ public:
     // Quietly re-validate the stored user session at startup; emits
     // sessionRefreshing / sessionRefreshed(name) / sessionExpired().
     Q_INVOKABLE void refreshSession();
+    // Renews a short-lived web session token (SoundCloud now issues 1 h JWTs)
+    // with the oauth_refresh_token harvested from the web profile, if the
+    // access token has expired. Called when the API answers 401.
+    Q_INVOKABLE void refreshIfStale();
 
     QString currentToken() const { return m_accessToken; }
     bool isUserMode() const { return m_mode == ModeUser; }
@@ -71,6 +77,7 @@ private slots:
     void onTokenVerifyReply();
     void onSessionCheckReply();
     void onAuthorizeFinished();
+    void onWebRefreshReply();
 
 private:
     enum Mode { ModeNone, ModeAnon, ModeUser };
@@ -82,6 +89,10 @@ private:
     void startPkceLogin();
     QNetworkRequest tokenRequest() const;
     void postToken(const QUrlQuery &form);
+    void refreshWebToken();
+    void scheduleWebRefresh();
+    void checkSession();
+    void verifyToken();
 
     Settings *m_settings = nullptr;
     TokenStore *m_store = nullptr;
@@ -104,4 +115,11 @@ private:
     QString m_redirectUri;
     QString m_pendingToken;
     QString m_lastRejectedHarvest;
+    QString m_harvestedRefresh;      // oauth_refresh_token found with the harvested token
+    QNetworkReply *m_webRefreshReply = nullptr;
+    QTimer *m_refreshTimer = nullptr;
+    bool m_checkAfterRefresh = false; // run the /me check once the refresh finishes
+    bool m_checkRefreshTried = false; // a 401 from /me already triggered one refresh
+    bool m_verifyAfterRefresh = false; // sign-in: verify with /me once the refresh finishes
+    QString m_lastTriedRefresh;       // last refresh token sent, so a spent one is not retried
 };
