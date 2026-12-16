@@ -6,6 +6,8 @@
 #include <QDir>
 #include <QFile>
 #include <QSaveFile>
+#include <QRegularExpression>
+#include <QDate>
 #include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -76,7 +78,7 @@ void DownloadManager::downloadTrack(const QVariantMap &track, bool saveToMusic)
     }
     // manual download: allow re-download
     m_doneIds.remove(id);
-    enqueue({id, safe, saveToMusic});
+    enqueue({id, safe, saveToMusic, track});
 }
 
 void DownloadManager::autoDownload(const QVariantMap &track, bool saveToMusic)
@@ -103,7 +105,7 @@ void DownloadManager::autoDownload(const QVariantMap &track, bool saveToMusic)
     safe.replace(QLatin1Char(':'), QLatin1Char('-'));
     safe = safe.left(120);
 
-    enqueue({id, safe, saveToMusic});
+    enqueue({id, safe, saveToMusic, track});
 }
 
 void DownloadManager::enqueue(const Job &job)
@@ -127,6 +129,7 @@ void DownloadManager::processNext()
     }
     m_activeIds.insert(job.id);
     m_currentId = job.id;
+    m_track = job.track;
     resolveAndDownload(job.id, job.baseName, job.toMusic);
 }
 
@@ -162,6 +165,7 @@ void DownloadManager::resolveAndDownload(const QString &trackId, const QString &
 void DownloadManager::onApiSuccess(const QString &tag, const QVariantMap &data)
 {
     if (tag == QLatin1String("dl-track")) {
+        collectTags(data);
         const QVariantList trans = data.value(QStringLiteral("media")).toMap()
                 .value(QStringLiteral("transcodings")).toList();
         for (const QVariant &tv : trans) {
@@ -261,25 +265,25 @@ void DownloadManager::startDownload(const QUrl &url, const QString &baseName, bo
     loop.exec();
 
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
+    if (!reply->isFinished() || reply->error() != QNetworkReply::NoError || status < 200 || status >= 300) {
         reply->deleteLater();
         finishJob(false, tr("Download failed (%1)").arg(status));
         return;
     }
 
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
         reply->deleteLater();
         finishJob(false, tr("Cannot write %1").arg(path));
         return;
     }
-    f.write(reply->readAll());
-    f.close();
+    const QByteArray bytes = reply->readAll();
     reply->deleteLater();
-
-    setStatus(tr("Saved to %1").arg(path));
-    emit finished(path);
-    finishJob(true, QString());
+    if (bytes.isEmpty() || f.write(bytes) != bytes.size() || !f.commit()) {
+        finishJob(false, tr("Could not save download"));
+        return;
+    }
+    finishDownload(path);
 }
 
 void DownloadManager::downloadHls(const QUrl &playlistUrl, const QString &outPath)
@@ -349,7 +353,89 @@ void DownloadManager::downloadHls(const QUrl &playlistUrl, const QString &outPat
         finishJob(false, tr("Could not save download"));
         return;
     }
-    setStatus(tr("Saved to %1").arg(outPath));
-    emit finished(outPath);
+    finishDownload(outPath);
+}
+
+void DownloadManager::collectTags(const QVariantMap &data)
+{
+    const QVariantMap publisher = data.value(QStringLiteral("publisher_metadata")).toMap();
+    m_tags = AudioTags::Metadata();
+    m_tags.title = data.value(QStringLiteral("title"), m_track.value(QStringLiteral("title"))).toString();
+    m_tags.artist = publisher.value(QStringLiteral("artist")).toString().trimmed();
+    if (m_tags.artist.isEmpty())
+        m_tags.artist = data.value(QStringLiteral("user")).toMap().value(QStringLiteral("username")).toString();
+    if (m_tags.artist.isEmpty())
+        m_tags.artist = m_track.value(QStringLiteral("username")).toString();
+    m_tags.album = publisher.value(QStringLiteral("album_title")).toString().trimmed();
+    m_tags.albumArtist = publisher.value(QStringLiteral("album_artist")).toString().trimmed();
+    m_tags.trackNumber = publisher.value(QStringLiteral("track_number")).toInt();
+    if (m_tags.album.isEmpty()) {
+        m_tags.album = m_track.value(QStringLiteral("playlistTitle")).toString();
+        if (m_tags.albumArtist.isEmpty())
+            m_tags.albumArtist = m_track.value(QStringLiteral("playlistArtist")).toString();
+        m_tags.trackNumber = m_track.value(QStringLiteral("playlistTrackNumber")).toInt();
+    }
+    if (m_tags.albumArtist.isEmpty())
+        m_tags.albumArtist = m_tags.artist;
+    m_tags.genre = data.value(QStringLiteral("genre"), m_track.value(QStringLiteral("genre"))).toString();
+    const auto date = [](const QVariant &value) {
+        QString text = value.toString().left(10);
+        text.replace(QLatin1Char('/'), QLatin1Char('-'));
+        return QDate::fromString(text, Qt::ISODate).toString(Qt::ISODate);
+    };
+    m_tags.date = date(data.value(QStringLiteral("release_date")));
+    if (m_tags.date.isEmpty())
+        m_tags.date = date(data.value(QStringLiteral("created_at")));
+    QUrl permalink(data.value(QStringLiteral("permalink_url"),
+                              m_track.value(QStringLiteral("permalinkUrl"))).toString());
+    permalink.setQuery(QString());
+    permalink.setFragment(QString());
+    m_tags.comment = permalink.toString(QUrl::RemoveUserInfo);
+    m_artworkUrl = QUrl(data.value(QStringLiteral("artwork_url")).toString());
+    QString artworkPath = m_artworkUrl.path();
+    artworkPath.replace(QRegularExpression(QStringLiteral("-(large|small|tiny|crop|t[0-9]+x[0-9]+)(?=\\.jpg$)")),
+                        QStringLiteral("-t500x500"));
+    m_artworkUrl.setPath(artworkPath);
+}
+
+void DownloadManager::finishDownload(const QString &path)
+{
+    setStatus(tr("Writing download tags…"));
+    if (m_artworkUrl.scheme() == QLatin1String("https")) {
+        QNetworkAccessManager nam;
+        QNetworkRequest req(m_artworkUrl);
+        req.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
+        QNetworkReply *reply = nam.get(req);
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        bool oversized = false;
+        connect(reply, &QIODevice::readyRead, &loop, [&]() {
+            if (reply->bytesAvailable() > 5 * 1024 * 1024) {
+                oversized = true;
+                loop.quit();
+            }
+        });
+        connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+        connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(8000);
+        if (!reply->isFinished())
+            loop.exec();
+        if (!oversized && reply->isFinished() && reply->error() == QNetworkReply::NoError
+                && reply->bytesAvailable() <= 5 * 1024 * 1024) {
+            const QByteArray jpeg = reply->readAll();
+            if (jpeg.startsWith("\xff\xd8\xff") && jpeg.endsWith("\xff\xd9"))
+                m_tags.jpeg = jpeg;
+        }
+        if (m_tags.jpeg.isEmpty())
+            qWarning("Download cover artwork unavailable");
+    }
+    const AudioTags::Result result = AudioTags::write(path, m_tags);
+    if (result == AudioTags::Result::Failed)
+        qWarning("Could not write download tags; original audio kept");
+    else if (result == AudioTags::Result::Unsupported)
+        qWarning("Download tags skipped for unsupported audio");
+    setStatus(tr("Saved to %1").arg(path));
+    emit finished(path);
     finishJob(true, QString());
 }
